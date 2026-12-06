@@ -1,0 +1,129 @@
+
+# ==========================================
+# STAGE 1: BUILD FRONTEND ASSETS
+# ==========================================
+FROM node:24-bookworm-slim AS frontend
+
+WORKDIR /app
+
+COPY package.json package-lock.json ./
+RUN npm ci --ignore-scripts
+
+# Laravel Vite plugin and Tailwind source detection
+COPY composer.json artisan ./
+COPY vite.config.js ./
+COPY app ./app
+COPY routes ./routes
+COPY resources ./resources
+COPY public ./public
+
+RUN npm run build
+
+
+# ==========================================
+# STAGE 2: PHP 8.4 + FRANKENPHP BASE
+# ==========================================
+FROM dunglas/frankenphp:1-php8.4-bookworm AS base
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libcap2-bin \
+    && rm -rf /var/lib/apt/lists/* \
+    && cp "$PHP_INI_DIR/php.ini-production" "$PHP_INI_DIR/php.ini" \
+    && install-php-extensions \
+        intl \
+        mbstring \
+        zip \
+        pdo_mysql \
+        opcache \
+    && setcap CAP_NET_BIND_SERVICE=+eip /usr/local/bin/frankenphp
+
+WORKDIR /app
+
+
+# ==========================================
+# STAGE 3: INSTALL COMPOSER DEPENDENCIES
+# ==========================================
+FROM base AS dependencies
+
+COPY --from=composer:2 /usr/bin/composer /usr/bin/composer
+
+COPY composer.json composer.lock ./
+
+RUN composer install \
+    --no-dev \
+    --no-interaction \
+    --no-progress \
+    --no-scripts \
+    --no-autoloader \
+    --prefer-dist
+
+
+# ==========================================
+# STAGE 4: BUILD LARAVEL APPLICATION
+# ==========================================
+FROM dependencies AS build
+
+COPY . .
+
+COPY --from=frontend /app/public/build ./public/build
+
+RUN mkdir -p \
+    storage/framework/cache/data \
+    storage/framework/sessions \
+    storage/framework/views \
+    storage/framework/testing \
+    storage/logs \
+    storage/app/private \
+    storage/app/public \
+    bootstrap/cache \
+    && composer dump-autoload \
+        --no-dev \
+        --classmap-authoritative \
+        --no-interaction
+
+
+# ==========================================
+# STAGE 5: PRODUCTION RUNTIME
+# ==========================================
+FROM base AS runtime
+
+WORKDIR /app
+
+COPY --from=build /app /app
+
+# FrankenPHP official Caddy configuration location
+COPY Caddyfile /etc/frankenphp/Caddyfile
+
+# Writable directories for Laravel and Caddy
+RUN mkdir -p \
+    /config/caddy \
+    /data/caddy \
+    /app/storage/framework/cache/data \
+    /app/storage/framework/sessions \
+    /app/storage/framework/views \
+    /app/storage/app/private \
+    /app/bootstrap/cache \
+    && chown -R www-data:www-data \
+        /app/storage \
+        /app/bootstrap/cache \
+        /config \
+        /data
+
+# Production defaults
+ENV PORT=80 \
+    APP_ENV=production \
+    APP_DEBUG=false \
+    LOG_CHANNEL=stderr \
+    CACHE_STORE=array \
+    SESSION_DRIVER=array \
+    QUEUE_CONNECTION=sync \
+    XDG_CONFIG_HOME=/config \
+    XDG_DATA_HOME=/data
+
+# Run as non-root user.
+# FrankenPHP has CAP_NET_BIND_SERVICE for port 80.
+USER www-data
+
+EXPOSE 80
+
+CMD ["frankenphp", "run", "--config", "/etc/frankenphp/Caddyfile"]
